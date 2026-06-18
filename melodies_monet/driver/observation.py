@@ -184,7 +184,10 @@ class observation:
                 # additional development to deal with files crossing intervals needed (eg situations where orbit start at 23hrs, ends next day).
                 if time_interval is not None:
                     self.obj = self.obj.sel(time=slice(time_interval[0], time_interval[-1]))
-
+            elif self.sat_type == 'cris_l2_nh3':
+                #from monetio import cris_l2_nh3
+                print('Reading CRIS NH3 with the new development code')
+                self.obj = mio.sat.cris_l2_nh3.open_cris_l2_nh3(self.file,control_dict=control_dict)
             elif self.sat_type == "mopitt_l3":
                 print("Reading MOPITT")
                 if time_interval is not None:

@@ -403,3 +403,681 @@ def omps_nm_pairing_apriori(model_data,obs_data,ozone_ppbv_varname):
                         'time':(['time'],obs_data.time.values),
                     })
     return ds
+
+
+## code to pairing CrIS NH3 and UFSChem model outputs
+
+def _standardize_cris_swath_dims_new(obs_data):
+    """
+    Ensure CrIS swath dimensions are consistent.
+    """
+    ds = obs_data
+
+    if 'xtrack' in ds.dims and 'y' not in ds.dims:
+        ds = ds.rename({'xtrack': 'y'})
+
+    if 'Latitude' in ds and 'latitude' not in ds:
+        ds = ds.rename({'Latitude': 'latitude'})
+    if 'Longitude' in ds and 'longitude' not in ds:
+        ds = ds.rename({'Longitude': 'longitude'})
+
+    return ds
+
+def _get_valid_model_time_indices_cris(model_data, obs_swath):
+    """
+    Return all model time indices within +/- 1 hour of any CrIS pixel UTC hour.
+    Requires:
+        obs_swath["utc_hour"] : CrIS pixel UTC hour
+        model_data["time_utc_hour"]: model UTC hour
+
+    Returns:
+        valid_idx : list of model time indices
+    """
+    import numpy as np
+
+    obs_swath = _standardize_cris_swath_dims_new(obs_swath)
+
+    cris_hours = obs_swath["utc_hour"].values.astype(int)
+    model_hours = model_data["time_utc_hour"].values.astype(int)
+
+    valid_idx = []
+
+    for i, mh in enumerate(model_hours):
+        diff = np.abs(cris_hours - mh)
+
+        # handle day boundary, e.g., 23 and 00 are 1 hour apart
+        diff = np.minimum(diff, 24 - diff)
+
+        if np.any(diff <= 1):
+            valid_idx.append(i)
+
+    return valid_idx
+
+def _select_cris_swath_for_model_hour(obs_swath, model_hour):
+    """
+    Select CrIS pixels within +/- 1 hour of one model UTC hour.
+
+    Requires:
+        obs_swath["utc_hour"] : CrIS pixel UTC hour
+
+    Returns:
+        obs_sub : CrIS swath subset for this model hour
+            or None if no pixels are found
+    """
+    import numpy as np
+
+    obs_swath = _standardize_cris_swath_dims_new(obs_swath)
+
+    cris_hours = obs_swath["utc_hour"].values.astype(int)
+
+    diff = np.abs(cris_hours - int(model_hour))
+
+    # handle day boundary, e.g., 23 and 00 are 1 hour apart
+    diff = np.minimum(diff, 24 - diff)
+
+    swath_idx = np.where(diff <= 1)[0]
+
+    if len(swath_idx) == 0:
+        return None
+
+    return obs_swath.isel(time=swath_idx)
+
+
+def _select_model_time_within_1hr(model_data, obs_swath):
+    """
+    Select model time within ±1 hour of satellite overpass.
+    """
+    import numpy as np
+
+    times = obs_swath.time.values
+
+    if len(times) == 0:
+        return None
+
+    #Use central time instead of np.medican (datetime safe)
+    t_center = times[len(times)//2]
+
+    model_times = model_data.time.values
+    time_diff = np.abs(model_times - t_center)
+
+    valid_idx = np.where(time_diff <= np.timedelta64(1, 'h'))[0]
+
+    if len(valid_idx) == 0:
+        return None
+
+    f = valid_idx[np.argmin(time_diff[valid_idx])]
+    return model_data.isel(time=f)
+
+def _compute_pixel_level_satellite_adjustment_new(model_data_t, obs_swath, obs_nh3_var):
+    """
+    Lower-memory version.
+
+    Returns
+    -------
+    obs_total : np.ndarray, shape (n_pix,)
+    Observed total column per pixel
+    model_total_raw : np.ndarray, shape (n_pix,)
+    Model total column in satellite layers before AK correction
+    model_total_new : np.ndarray, shape (n_pix,)
+    Model total column in satellite layers after AK correction
+    """
+    import gc
+    import numpy as np
+    import xarray as xr
+    import xesmf as xe
+
+    g = np.float32(9.80665) # m s-2
+    mw_dryair = np.float32(28.97e-3) # kg mol-1
+    ppb_to_molmol = np.float32(1e-9)
+
+    # ----------------------------------------------------------
+    # 0. Standardize / flatten observation arrays
+    # ----------------------------------------------------------
+    obs_swath = _standardize_cris_swath_dims_new(obs_swath)
+
+    obs_lat = np.asarray(obs_swath["latitude"].data, dtype=np.float32).ravel()
+    obs_lon = np.asarray(obs_swath["longitude"].data, dtype=np.float32).ravel()
+
+    sat_presmid_pa = np.asarray(obs_swath["PressureLevel"].data, dtype=np.float32)
+    sat_presmid_pa = sat_presmid_pa * np.float32(100.0)  #since model pressure is pa, satellite pressure is converted to pa from hPa
+
+    nh3_prior = np.asarray(obs_swath["nh3_apriori"].data, dtype=np.float32)
+    ak_obs = np.asarray(obs_swath["AveragingKernel"].data, dtype=np.float32)
+    obs_total = np.asarray(obs_swath[obs_nh3_var].data, dtype=np.float32).ravel()
+    pwf_col = np.asarray(obs_swath["PWF_col"].data, dtype=np.float32)
+    col_dry_air = np.asarray(obs_swath["col_DRY_air"].data, dtype=np.float32)
+    n_pix = obs_lat.size
+    n_sat_lev = sat_presmid_pa.shape[1]
+
+    if nh3_prior.shape != ak_obs.shape:
+        raise ValueError(
+            f"nh3_apriori shape {nh3_prior.shape} and AveragingKernel shape {ak_obs.shape} do not match"
+        )
+    if sat_presmid_pa.shape != nh3_prior.shape:
+        raise ValueError(
+            f"Pressurelevel shape {sat_presmid_pa.shape} and nh3_apriori shape {nh3_prior.shape} do not match"
+        )
+
+    # ----------------------------------------------------------
+    # 1. Find model variable names
+    # ----------------------------------------------------------
+    def _pick_name(ds, candidates):
+        for name in candidates:
+            if name in ds:
+                return name
+        raise KeyError(f"None of these variables found: {candidates}")
+
+    # model vertical pressure midpoint [Pa]
+    pres_name = _pick_name(model_data_t, ["pres_pa_mid", "presmid", "pressure_mid"])
+    # model layer pressure thickness [Pa]
+    dp_name = _pick_name(model_data_t, ["dp", "dpres", "pressure_thickness"])
+    # model NH3 mixing ratio [ppb preferred]
+    nh3_name = _pick_name(model_data_t, ["nh3layer_ppb", "nh3_layer_ppb", "nh3_layer_mr", "nh3_ppb"])
+
+    # latitude / longitude
+    lat_name = "latitude" if "latitude" in model_data_t else "lat"
+    lon_name = "longitude" if "longitude" in model_data_t else "lon"
+
+    # ----------------------------------------------------------
+    # 2. Pull model arrays as float32
+    # model_data_t should be ONE model time already
+    # ----------------------------------------------------------
+    mod_lat2d = np.asarray(model_data_t[lat_name].data, dtype=np.float32)
+    mod_lon2d = np.asarray(model_data_t[lon_name].data, dtype=np.float32)
+
+    mod_pres = model_data_t[pres_name].astype(np.float32)
+    mod_dp = model_data_t[dp_name].astype(np.float32)
+    mod_nh3 = model_data_t[nh3_name].astype(np.float32)
+
+    # remove time dimension if still present
+    if mod_pres.ndim == 4:
+        mod_pres = mod_pres.isel({mod_pres.dims[0]: 0})
+    if mod_dp.ndim == 4:
+        mod_dp = mod_dp.isel({mod_dp.dims[0]: 0})
+    if mod_nh3.ndim == 4:
+        mod_nh3 = mod_nh3.isel({mod_nh3.dims[0]: 0})
+
+    lev_dim = mod_pres.dims[0]
+    n_mod_lev = mod_pres.sizes[lev_dim]
+
+    # ----------------------------------------------------------
+    # 3. Make longitude convention consistent
+    # ----------------------------------------------------------
+    if np.nanmax(mod_lon2d) > 180:
+        obs_lon = np.where(obs_lon < 0, obs_lon + 360, obs_lon).astype(np.float32, copy=False)
+    else:
+        obs_lon = np.where(obs_lon > 180, obs_lon - 360, obs_lon).astype(np.float32, copy=False)
+
+    # ----------------------------------------------------------
+    # 4. Regrid model profiles to observation pixels
+    # Memory saver: regrid ONE LEVEL at a time
+    # ----------------------------------------------------------
+    src_grid = {"lon": mod_lon2d, "lat": mod_lat2d}
+    dst_grid = {"lon": obs_lon, "lat": obs_lat}
+
+    regrid = xe.Regridder(
+        src_grid,
+        dst_grid,
+        "nearest_s2d",
+        locstream_out=True,
+        reuse_weights=False,
+    )
+
+    mod_pres_pix = np.full((n_pix, n_mod_lev), np.nan, dtype=np.float32)
+    mod_dp_pix = np.full((n_pix, n_mod_lev), np.nan, dtype=np.float32)
+    mod_nh3_pix = np.full((n_pix, n_mod_lev), np.nan, dtype=np.float32)
+
+    for k in range(n_mod_lev):
+        mod_pres_pix[:, k] = np.asarray(
+            regrid(mod_pres.isel({lev_dim: k}).data),
+            dtype=np.float32,
+        )
+        mod_dp_pix[:, k] = np.asarray(
+            regrid(mod_dp.isel({lev_dim: k}).data),
+            dtype=np.float32,
+        )
+        mod_nh3_pix[:, k] = np.asarray(
+            regrid(mod_nh3.isel({lev_dim: k}).data),
+            dtype=np.float32,
+        )
+
+    del mod_pres, mod_dp, mod_nh3
+    gc.collect()
+
+    # ----------------------------------------------------------
+    # 5. Vertical interpolation and AK correction
+    # Memory saver: process in chunks and only store final totals
+    # ----------------------------------------------------------
+    model_total_raw = np.full(n_pix, np.nan, dtype=np.float32)
+    model_total_new = np.full(n_pix, np.nan, dtype=np.float32)
+
+    chunk_size = 5000
+
+    for i0 in range(0, n_pix, chunk_size):
+        i1 = min(i0 + chunk_size, n_pix)
+
+        for i in range(i0, i1):
+            p_sat = sat_presmid_pa[i, :]
+            prior_i = nh3_prior[i, :]
+            ak_i = ak_obs[i, :]
+            pwf_i = pwf_col[i, :]
+            col_dry_air_i = col_dry_air[i]
+
+            p_mod = mod_pres_pix[i, :]
+            dp_mod = mod_dp_pix[i, :]
+            nh3_mod = mod_nh3_pix[i, :]
+
+            valid = (
+                np.isfinite(p_mod) & np.isfinite(dp_mod) & np.isfinite(nh3_mod) &
+                (p_mod > 0) & (dp_mod > 0)
+            )
+
+            if valid.sum() < 2:
+                continue
+
+            p_mod = p_mod[valid]
+            dp_mod = dp_mod[valid]
+            nh3_mod = nh3_mod[valid]
+
+            # sort model profile by pressure ascending for np.interp
+            srt = np.argsort(p_mod)
+            p_mod = p_mod[srt]
+            dp_mod = dp_mod[srt]
+            nh3_mod = nh3_mod[srt]*ppb_to_molmol  #model ppb to mol/mol
+
+            x_mod = np.log(p_mod)
+
+            nh3_interp = np.full(n_sat_lev, np.nan, dtype=np.float32)
+            dp_interp = np.full(n_sat_lev, np.nan, dtype=np.float32)
+
+            sat_ok = np.isfinite(p_sat) & (p_sat > 0)
+            if sat_ok.sum() == 0:
+                continue
+
+            x_sat = np.log(p_sat[sat_ok])
+
+            in_range = (x_sat >= x_mod[0]) & (x_sat <= x_mod[-1])
+            if in_range.any():
+                nh3_tmp = np.interp(x_sat[in_range], x_mod, nh3_mod).astype(np.float32)
+                dp_tmp = np.interp(x_sat[in_range], x_mod, dp_mod).astype(np.float32)
+
+                sat_idx = np.where(sat_ok)[0][in_range]
+                nh3_interp[sat_idx] = nh3_tmp
+                dp_interp[sat_idx] = dp_tmp
+
+            # dry air moles per satellite layer
+            drylayer_mol = (dp_interp / g) / mw_dryair # mol m-2
+            drylayer_mol_total = np.nansum(drylayer_mol)
+            
+            #print(drylayer_mol)  
+            model_layer_raw = nh3_interp   #unit mol/mol
+            
+            # AK correction in satellite layer space
+    
+            prior_i = np.nan_to_num(prior_i, nan=0.0) #replace all nun with zeros
+            ak_i = np.nan_to_num(ak_i, nan=0.0)
+            model_layer_raw = np.nan_to_num(model_layer_raw, nan=0.0)
+            pwf_i = np.nan_to_num(pwf_i, nan=0.0)
+            pwf_i_i = pwf_i * col_dry_air_i  #unit of pwf_i_i is mol/m2
+            model_layer_new = np.dot(pwf_i_i,prior_i) + np.dot(ak_i, (model_layer_raw - prior_i))  #following summary product guide line 
+            #https://docserver.gesdisc.eosdis.nasa.gov/public/project/TROPESS/User_Guides/TROPESS-NH3_L2_Product_Quick_Start_User_Guide_Summary_only.pdf
+            #final unit of model_layer_new is in mol/m2
+            
+
+            # model layer column before AK correction
+            model_layer_raw = nh3_interp * drylayer_mol # mol m-2
+            
+            # AK correction in satellite layer space
+            #model_layer_new =  model_layer_new * drylayer_mol
+
+            model_total_raw[i] = np.nansum(model_layer_raw, dtype=np.float32)
+            #model_total_new[i] = np.nansum(model_layer_new, dtype=np.float32)
+            model_total_new[i] = model_layer_new 
+        gc.collect()
+
+    # ----------------------------------------------------------
+    # 6. Cleanup
+    # ----------------------------------------------------------
+    del mod_pres_pix, mod_dp_pix, mod_nh3_pix
+    gc.collect()
+
+    return obs_total, model_total_raw, model_total_new
+
+def cris_l2_nh3_pairing_apriori_new(model_data,obs_swath,model_var_list,obs_nh3_var="nh3_totalcolumn"):
+    """
+    Final CrIS NH3 pairing using OMPS-style temporal collocation.
+
+    Logic:
+    - Use all CrIS pixel utc_hour values.
+    - Find all model time indices within +/- 1 hour of any CrIS pixel.
+    - For each valid model hour:
+    1. select CrIS pixels within +/- 1 hour of that model hour
+    2. apply NH3 AK/prior adjustment in satellite pixel space
+    3. bin paired pixels to model grid
+    4. accumulate into final 2-D model grid
+    """
+
+    import numpy as np
+    import xarray as xr
+    import gc
+
+    obs_swath = _standardize_cris_swath_dims_new(obs_swath)
+
+    valid_idx = _get_valid_model_time_indices_cris(model_data, obs_swath)
+
+    if len(valid_idx) == 0:
+        raise ValueError("No model time within +/- 1 hour of CrIS UTC hour")
+
+    model_hours_all = model_data["time_utc_hour"].values.astype(int)
+
+    # --------------------------------------------------
+    # Model grid
+    # --------------------------------------------------
+    lat_mod = model_data["latitude"].isel(time=0).values \
+        if "time" in model_data["latitude"].dims else model_data["latitude"].values
+
+    lon_mod = model_data["longitude"].isel(time=0).values \
+        if "time" in model_data["longitude"].dims else model_data["longitude"].values
+
+    grid_shape = lat_mod.shape
+
+    # make model longitude convention consistent
+    lon_mod_use = np.where(lon_mod < 0, lon_mod + 360, lon_mod)
+
+    # --------------------------------------------------
+    # Final accumulated 2-D grids
+    # --------------------------------------------------
+    grid_sum_obs = np.zeros(grid_shape, dtype=np.float32)
+    grid_sum_raw = np.zeros(grid_shape, dtype=np.float32)
+    grid_sum_new = np.zeros(grid_shape, dtype=np.float32)
+    grid_count = np.zeros(grid_shape, dtype=np.int32)
+
+    # --------------------------------------------------
+    # Loop through all valid model times
+    # --------------------------------------------------
+    for it in valid_idx:
+
+        mh = int(model_hours_all[it])
+        print(f"Processing model time index {it}, UTC hour {mh}", flush=True)
+
+        obs_sub = _select_cris_swath_for_model_hour(obs_swath, mh)
+
+        if obs_sub is None:
+            print(f"No CrIS pixels found for model UTC hour {mh}", flush=True)
+            continue
+
+        model_data_t = model_data.isel(time=it)
+
+        # --------------------------------------------------
+        # Pixel-level NH3 AK/prior adjustment
+        # Keep this function unchanged
+        # --------------------------------------------------
+        obs_total, model_total_raw, model_total_new = (
+            _compute_pixel_level_satellite_adjustment_new(
+            model_data_t,
+            obs_sub,
+            obs_nh3_var
+            )
+        )
+
+        # --------------------------------------------------
+        # Spatial binning to model grid for this time window
+        # --------------------------------------------------
+        sat_lat = np.ravel(obs_sub["latitude"].data).astype(np.float32, copy=False)
+        sat_lon = np.ravel(obs_sub["longitude"].data).astype(np.float32, copy=False)
+
+        obs_total = np.ravel(obs_total).astype(np.float32, copy=False)
+        model_total_raw = np.ravel(model_total_raw).astype(np.float32, copy=False)
+        model_total_new = np.ravel(model_total_new).astype(np.float32, copy=False)
+
+        # make satellite longitude convention consistent with model grid
+        sat_lon = np.where(sat_lon < 0, sat_lon + 360, sat_lon)
+
+        n_pix = min(
+            len(sat_lat),
+            len(sat_lon),
+            len(obs_total),
+            len(model_total_raw),
+            len(model_total_new)
+        )
+
+        for k in range(n_pix):
+
+            lat_val = sat_lat[k]
+            lon_val = sat_lon[k]
+            obs_val = obs_total[k]
+            raw_val = model_total_raw[k]
+            new_val = model_total_new[k]
+
+            if not np.isfinite(lat_val) or not np.isfinite(lon_val):
+                continue
+
+            if not np.isfinite(obs_val):
+                continue
+
+            # nearest model grid point
+            iy = np.argmin(np.abs(lat_mod[:, 0] - lat_val))
+            ix = np.argmin(np.abs(lon_mod_use[0, :] - lon_val))
+
+            grid_sum_obs[iy, ix] += obs_val
+
+            if np.isfinite(raw_val):
+                grid_sum_raw[iy, ix] += raw_val
+
+            if np.isfinite(new_val):
+                grid_sum_new[iy, ix] += new_val
+
+            grid_count[iy, ix] += 1
+
+        print(f"Finished accumulation for model time index {it}", flush=True)
+
+        del obs_sub, model_data_t
+        del obs_total, model_total_raw, model_total_new
+        del sat_lat, sat_lon
+        gc.collect()
+
+    # --------------------------------------------------
+    # Final 2-D averages
+    # --------------------------------------------------
+    sat_total_grid = np.full(grid_shape, np.nan, dtype=np.float32)
+    model_total_raw_grid = np.full(grid_shape, np.nan, dtype=np.float32)
+    model_total_new_grid = np.full(grid_shape, np.nan, dtype=np.float32)
+
+    valid = grid_count > 0
+
+    sat_total_grid[valid] = grid_sum_obs[valid] / grid_count[valid]
+    model_total_raw_grid[valid] = grid_sum_raw[valid] / grid_count[valid]
+    model_total_new_grid[valid] = grid_sum_new[valid] / grid_count[valid]
+
+    # --------------------------------------------------
+    # Final dataset
+    # --------------------------------------------------
+    ds_out = xr.Dataset(
+        {
+            f"{obs_nh3_var}_model_new": (
+                ["grid_yt", "grid_xt"],
+                model_total_new_grid.astype(np.float32)
+            ),
+            f"{obs_nh3_var}_model_raw": (
+                ["grid_yt", "grid_xt"],
+                model_total_raw_grid.astype(np.float32)
+            ),
+            f"{obs_nh3_var}_sat": (
+                ["grid_yt", "grid_xt"],
+                sat_total_grid.astype(np.float32)
+            ),
+            "n_obs": (
+                ["grid_yt", "grid_xt"],
+                grid_count.astype(np.float32)
+            ),
+        },
+        coords={
+            "grid_yt": model_data["grid_yt"].values,
+            "grid_xt": model_data["grid_xt"].values,
+            "latitude": (
+                ["grid_yt", "grid_xt"],
+                lat_mod.astype(np.float32)
+            ),
+            "longitude": (
+                ["grid_yt", "grid_xt"],
+                lon_mod.astype(np.float32)
+            ),
+        },
+        attrs={
+            "Units": "all NH3 columns are in mol/m2",
+            "AK_correction": "model profiles are adjusted with CrIS satellite operator",
+            "time_selection": "all model times within +/- 1 hour of CrIS utc_hour",
+            "pairing_method": "pixel-level AK adjustment followed by satellite binning to model grid",
+            "resolution": "model_grid",
+            "final_dimension": "2D model grid",
+        }
+    )
+
+    del grid_sum_obs, grid_sum_raw, grid_sum_new, grid_count
+    del sat_total_grid, model_total_raw_grid, model_total_new_grid
+    gc.collect()
+
+    return ds_out
+
+
+def cris_l2_nh3_pairing_apriori_new_1(model_data,obs_swath,model_var_liist,obs_nh3_var="nh3_totalcolumn"):
+    """
+    Final pairing:
+    - Satellite adjusted using model vertical shape
+    - Spatially averaged into model grid
+    - Model column unchanged
+    """
+
+    import numpy as np
+    import xarray as xr
+    import gc
+    # ---------------------------------------------------------
+    # 1. Select model time
+    # ---------------------------------------------------------
+
+    model_data_t = _select_model_time_within_1hr(model_data, obs_swath)
+    if model_data_t is None:
+        raise Valueerror("No Model time within 1 hour")
+    # ---------------------------------------------------------
+    # 2. Pixel-level AK adjustment
+    # ---------------------------------------------------------
+    obs_total, model_total_raw, model_total_new = _compute_pixel_level_satellite_adjustment_new(
+        model_data_t,
+        obs_swath,
+        obs_nh3_var
+    )
+    
+    
+    # ---------------------------------------------------------
+    # 3. Spatial binning to model grid
+    # ---------------------------------------------------------
+    lat_mod = model_data_t.latitude.data
+    lon_mod = model_data_t.longitude.data
+
+    #sat_lat = np.asarray(obs_swath['latitude'].values).ravel()
+    #sat_lon = np.asarray(obs_swath['longitude'].values).ravel()
+ 
+    sat_lat = np.ravel(obs_swath['latitude'].data).astype(np.float32,copy=False)
+    sat_lon = np.ravel(obs_swath['longitude'].data).astype(np.float32,copy=False)
+
+    #obs_total = np.asarray(obs_total).ravel()
+    #model_total_raw = np.asarray(model_total_raw).ravel()
+    #model_total_new = np.asarray(model_total_new).ravel()
+
+    obs_total = np.ravel(obs_total).astype(np.float32,copy=False)
+    model_total_raw = np.ravel(model_total_raw).astype(np.float32,copy=False)
+    model_total_new = np.ravel(model_total_new).astype(np.float32,copy=False)
+
+    del obs_swath
+    gc.collect()
+
+    # make longitude convention consistent with model grid
+    if np.nanmax(lon_mod) > 180:
+        sat_lon = np.where(sat_lon < 0, sat_lon + 360, sat_lon)
+    else:
+        sat_lon = np.where(sat_lon > 180, sat_lon - 360, sat_lon)
+
+    # initialize gridded sums/counts
+    grid_sum_obs = np.zeros(lat_mod.shape, dtype=np.float32)
+    grid_sum_raw = np.zeros(lat_mod.shape, dtype=np.float32)
+    grid_sum_new = np.zeros(lat_mod.shape, dtype=np.float32)
+    grid_count = np.zeros(lat_mod.shape, dtype=np.int32)
+
+    n_pix = min(len(sat_lat), len(sat_lon), len(obs_total), len(model_total_raw), len(model_total_new))
+
+    for k in range(n_pix):
+        lat_val = sat_lat[k]
+        lon_val = sat_lon[k]
+        obs_val = obs_total[k]
+        raw_val = model_total_raw[k]
+        new_val = model_total_new[k]
+        
+    
+        if not np.isfinite(lat_val) or not np.isfinite(lon_val):
+            continue
+        if not np.isfinite(obs_val):
+            continue
+
+        # nearest model grid point
+        iy = np.argmin(np.abs(lat_mod[:, 0] - lat_val))
+        ix = np.argmin(np.abs(lon_mod[0, :] - lon_val))
+
+        grid_sum_obs[iy, ix] += obs_val
+
+        if np.isfinite(raw_val):
+            grid_sum_raw[iy, ix] += raw_val
+
+        if np.isfinite(new_val):
+            grid_sum_new[iy, ix] += new_val
+
+        grid_count[iy, ix] += 1
+    del sat_lat, sat_lon, obs_total, model_total_raw, model_total_new
+    gc.collect()
+    sat_total_grid = np.full(lat_mod.shape, np.nan, dtype=np.float32)
+    model_total_raw_grid = np.full(lat_mod.shape, np.nan, dtype=np.float32)
+    model_total_new_grid = np.full(lat_mod.shape, np.nan, dtype=np.float32)
+
+    valid = grid_count > 0
+    sat_total_grid[valid] = grid_sum_obs[valid] / grid_count[valid]
+    model_total_raw_grid[valid] = grid_sum_raw[valid] / grid_count[valid]
+    model_total_new_grid[valid] = grid_sum_new[valid] / grid_count[valid]
+    
+    del grid_sum_obs, grid_sum_raw, grid_sum_new, valid
+    gc.collect()
+    # ---------------------------------------------------------
+    # 4. Model column (UNCHANGED)
+    # ---------------------------------------------------------
+    #model_column_grid = model_data_t[model_var_list[0]].astype(np.float32).data
+
+    # ---------------------------------------------------------
+    # 5. Final dataset
+    # ---------------------------------------------------------
+    ds_out = xr.Dataset(
+        {
+            f"{obs_nh3_var}_model_new": (
+                ["grid_yt", "grid_xt"],
+                model_total_new_grid
+            ),
+            f"{obs_nh3_var}_model_raw": (
+                ["grid_yt", "grid_xt"],
+                model_total_raw_grid
+            ),
+            f"{obs_nh3_var}": (
+                ["grid_yt", "grid_xt"],
+                sat_total_grid
+            ),
+        },
+        coords={
+            "grid_yt": model_data_t.grid_yt,
+            "grid_xt": model_data_t.grid_xt,
+            "latitude": (["grid_yt", "grid_xt"], model_data_t.latitude.astype(np.float32).data),
+            "longitude": (["grid_yt", "grid_xt"], model_data_t.longitude.astype(np.float32).data),
+        },
+        attrs={
+            "Units": "all are in mol/m2",
+            "AK_correction": "model profiles are adjusted with atellite operator",
+            "resolution": "model_grid",
+        }
+    )
+    del model_data_t
+    return ds_out

@@ -148,6 +148,11 @@ class model:
             print("**** Reading WRF-Chem model output...")
             self.mod_kwargs.update({"var_list": list_input_var})
             self.obj = mio.models._wrfchem_mm.open_mfdataset(self.files, **self.mod_kwargs)
+        elif 'ufschem_cris_nh3' in self.model.lower():
+            print('**** Reading UFS-Chem model NH3 from new development code')
+            #self.mod_kwargs.update({'var_list' : list_input_var})
+            self.obj = mio.models.ufschem_cris_nh3.open_ufschem_nh3(self.files,keep_layers=True)
+        
         elif "chimere" in self.model.lower():
             print("**** Reading Chimere model output...")
             self.mod_kwargs.update(
